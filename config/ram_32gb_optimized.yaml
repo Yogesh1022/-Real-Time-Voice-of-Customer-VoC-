@@ -1,0 +1,363 @@
+# Optimized Configuration for 32GB RAM Systems
+# Real-Time VoC Analytics Pipeline
+
+system:
+  ram_profile: "32gb"
+  optimize_for: "performance"  # vs "memory_efficiency"
+  enable_all_features: true
+
+# Model Configuration
+models:
+  # Sentiment Analysis Ensemble
+  sentiment:
+    strategy: "ensemble"
+    load_all_models: true  # Load RoBERTa, DistilBERT, VADER simultaneously
+    models:
+      roberta:
+        name: "cardiffnlp/twitter-roberta-base-sentiment-latest"
+        weight: 0.5
+        batch_size: 64
+        max_length: 512
+        device: "cuda"  # Set to "cpu" if no GPU
+        quantization: false  # No need with 32GB
+      distilbert:
+        name: "distilbert-base-uncased-finetuned-sst-2-english"
+        weight: 0.3
+        batch_size: 64
+        max_length: 512
+        device: "cuda"
+        quantization: false
+      vader:
+        weight: 0.2
+        enabled: true
+
+  # Clustering
+  clustering:
+    primary: "minibatch_kmeans"
+    algorithms:
+      minibatch_kmeans:
+        n_clusters: 20
+        batch_size: 1000
+        max_iter: 100
+      hdbscan:
+        min_cluster_size: 10
+        min_samples: 5
+        enabled: true
+      dbscan:
+        eps: 0.3
+        min_samples: 5
+        enabled: true
+
+  # Topic Modeling
+  topic_modeling:
+    primary: "bertopic"
+    bertopic:
+      nr_topics: 50
+      min_topic_size: 10
+      embedding_model: "all-MiniLM-L6-v2"
+      calculate_probabilities: true
+    lda:
+      n_topics: 30
+      enabled: true  # For comparison
+
+  # Anomaly Detection
+  anomaly_detection:
+    isolation_forest:
+      contamination: 0.1
+      n_estimators: 100
+    lstm_autoencoder:
+      enabled: true
+      sequence_length: 50
+      encoding_dim: 32
+
+  # Time Series Forecasting
+  forecasting:
+    prophet:
+      enabled: true
+      forecast_periods: 168  # 1 week hourly
+    arima:
+      enabled: true
+      order: [1, 1, 1]
+
+  # Named Entity Recognition
+  ner:
+    spacy_model: "en_core_web_lg"  # Large model for better accuracy
+    custom_ner: true
+
+# Feature Engineering
+feature_engineering:
+  compute_all_features: true  # All 100+ features
+  feature_groups:
+    text_statistics: true
+    linguistic_features: true
+    sentiment_lexicon: true
+    temporal_features: true
+    embedding_features: true
+    syntactic_features: true
+  
+  # Embedding Configuration
+  embeddings:
+    model: "sentence-transformers/all-MiniLM-L6-v2"
+    cache_size: 100000  # Cache 100k embeddings in RAM
+    dimension: 384
+    batch_size: 128
+
+# Feature Store
+feature_store:
+  type: "feast"
+  online_store:
+    type: "redis"
+    connection: "redis://localhost:6379"
+    max_memory: "6gb"
+    eviction_policy: "allkeys-lru"
+  offline_store:
+    type: "file"
+    path: "data/features"
+
+# Worker Configuration
+workers:
+  # Sentiment Analysis Workers
+  sentiment:
+    count: 3
+    batch_size: 64
+    prefetch_count: 100
+    timeout: 30
+  
+  # Clustering Workers
+  clustering:
+    count: 2
+    batch_size: 1000
+    prefetch_count: 50
+    timeout: 60
+  
+  # Feature Engineering Workers
+  features:
+    count: 2
+    batch_size: 100
+    prefetch_count: 200
+    timeout: 20
+  
+  # Topic Modeling Workers
+  topics:
+    count: 1
+    batch_size: 50
+    prefetch_count: 20
+    timeout: 120
+  
+  # NER Workers
+  ner:
+    count: 1
+    batch_size: 32
+    prefetch_count: 50
+    timeout: 30
+
+# Processing Pipeline
+processing:
+  queue_type: "redis_streams"
+  queue_maxlen: 100000
+  consumer_group: "voc_processors"
+  
+  # Batch Processing
+  batch_processing:
+    enabled: true
+    default_batch_size: 64
+    max_batch_wait_time: 1  # seconds
+  
+  # Pipeline Stages
+  stages:
+    - validation
+    - deduplication
+    - feature_extraction
+    - sentiment_analysis
+    - topic_modeling
+    - clustering
+    - anomaly_detection
+    - storage
+
+# Database Configuration
+database:
+  postgres:
+    pool_size: 20
+    max_overflow: 10
+    pool_timeout: 30
+    pool_recycle: 3600
+  
+  timescaledb:
+    pool_size: 10
+    max_overflow: 5
+    chunk_time_interval: "1 day"
+  
+  redis:
+    max_connections: 50
+    socket_keepalive: true
+    socket_keepalive_options:
+      TCP_KEEPIDLE: 60
+      TCP_KEEPINTVL: 10
+      TCP_KEEPCNT: 3
+  
+  vector_db:
+    type: "redis"  # Or "pinecone", "weaviate"
+    dimension: 384
+    index_type: "HNSW"
+    distance_metric: "cosine"
+
+# Caching Strategy
+caching:
+  # Model Caching
+  model_cache:
+    enabled: true
+    location: "memory"  # Models stay in RAM
+  
+  # Embedding Cache
+  embedding_cache:
+    enabled: true
+    max_size: 100000
+    ttl: 86400  # 24 hours
+  
+  # Feature Cache
+  feature_cache:
+    enabled: true
+    max_size: 50000
+    ttl: 3600  # 1 hour
+  
+  # Prediction Cache
+  prediction_cache:
+    enabled: true
+    ttl: 3600  # 1 hour
+
+# MLOps Configuration
+mlops:
+  # Experiment Tracking
+  mlflow:
+    tracking_uri: "http://localhost:5000"
+    experiment_name: "voc_analytics"
+    log_models: true
+    log_artifacts: true
+  
+  # Model Registry
+  model_registry:
+    enabled: true
+    auto_register: true
+    promotion_rules:
+      accuracy_threshold: 0.90
+      f1_threshold: 0.85
+  
+  # Drift Detection
+  drift_detection:
+    enabled: true
+    check_interval: 3600  # 1 hour
+    reference_window: 168  # 1 week in hours
+    alert_threshold: 0.5
+  
+  # A/B Testing
+  ab_testing:
+    enabled: true
+    default_split: 0.5
+    min_sample_size: 1000
+
+# API Configuration
+api:
+  host: "0.0.0.0"
+  port: 8000
+  workers: 4  # Uvicorn workers
+  timeout: 120
+  
+  # Rate Limiting
+  rate_limiting:
+    enabled: true
+    requests_per_minute: 100
+    burst: 20
+  
+  # CORS
+  cors:
+    allow_origins: ["*"]
+    allow_methods: ["*"]
+    allow_headers: ["*"]
+
+# Monitoring
+monitoring:
+  prometheus:
+    enabled: true
+    port: 9090
+    scrape_interval: 15
+  
+  grafana:
+    enabled: true
+    port: 3000
+  
+  # Metrics to Track
+  metrics:
+    - system_ram_usage
+    - system_cpu_usage
+    - model_inference_latency
+    - processing_throughput
+    - queue_depth
+    - cache_hit_rate
+    - prediction_confidence
+    - drift_score
+
+# Logging
+logging:
+  level: "INFO"
+  format: "json"
+  handlers:
+    - console
+    - file
+    - elk
+  
+  file:
+    path: "logs/voc_analytics.log"
+    max_bytes: 10485760  # 10MB
+    backup_count: 10
+
+# Performance Tuning
+performance:
+  # Async Configuration
+  async:
+    max_concurrent_requests: 1000
+    worker_connections: 1000
+  
+  # Garbage Collection
+  gc:
+    enabled: true
+    threshold: [700, 10, 10]
+  
+  # Profiling
+  profiling:
+    enabled: false  # Enable for debugging
+    output_dir: "data/profiling"
+
+# Data Validation
+data_validation:
+  enabled: true
+  tool: "great_expectations"
+  expectations_path: "tests/data_quality/expectations"
+  
+  # Validation Rules
+  rules:
+    max_null_percentage: 5
+    max_duplicate_percentage: 1
+    schema_strict: true
+
+# Alerts
+alerting:
+  enabled: true
+  channels:
+    - email
+    - slack
+    - webhook
+  
+  # Alert Rules
+  rules:
+    high_ram_usage:
+      threshold: 90  # percentage
+      severity: "warning"
+    model_drift:
+      threshold: 0.7
+      severity: "critical"
+    high_error_rate:
+      threshold: 5  # percentage
+      severity: "critical"
+    low_throughput:
+      threshold: 100  # msg/s
+      severity: "warning"

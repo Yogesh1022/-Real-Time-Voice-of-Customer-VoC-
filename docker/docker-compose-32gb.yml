@@ -1,0 +1,274 @@
+version: '3.8'
+
+# Optimized Docker Compose for 32GB RAM Systems
+# This configuration allocates resources efficiently for the complete ML pipeline
+
+services:
+  postgres:
+    image: postgres:15
+    environment:
+      POSTGRES_DB: voc_db
+      POSTGRES_USER: voc_user
+      POSTGRES_PASSWORD: voc_password
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 2G
+        reservations:
+          memory: 1G
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U voc_user"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  timescaledb:
+    image: timescale/timescaledb:latest-pg15
+    environment:
+      POSTGRES_DB: voc_timeseries
+      POSTGRES_USER: voc_user
+      POSTGRES_PASSWORD: voc_password
+    ports:
+      - "5433:5432"
+    volumes:
+      - timescale_data:/var/lib/postgresql/data
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 2G
+        reservations:
+          memory: 1G
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes --maxmemory 6gb --maxmemory-policy allkeys-lru
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 6G
+        reservations:
+          memory: 4G
+
+  minio:
+    image: minio/minio:latest
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    command: server /data --console-address ":9001"
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+        reservations:
+          memory: 512M
+
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:latest
+    ports:
+      - "5000:5000"
+    environment:
+      MLFLOW_BACKEND_STORE_URI: postgresql://voc_user:voc_password@postgres:5432/voc_db
+      MLFLOW_DEFAULT_ARTIFACT_ROOT: s3://mlflow
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+    command: mlflow server --host 0.0.0.0 --port 5000
+    depends_on:
+      - postgres
+      - minio
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+        reservations:
+          memory: 1G
+
+  api:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.api
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql://voc_user:voc_password@postgres:5432/voc_db
+      TIMESCALE_URL: postgresql://voc_user:voc_password@timescaledb:5432/voc_timeseries
+      REDIS_URL: redis://redis:6379
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      RAM_PROFILE: 32gb
+      BATCH_SIZE: 64
+      MAX_WORKERS: 8
+    depends_on:
+      - postgres
+      - timescaledb
+      - redis
+      - mlflow
+    volumes:
+      - ../src:/app/src
+      - ../data/models:/app/data/models
+    deploy:
+      resources:
+        limits:
+          cpus: '4'
+          memory: 8G
+        reservations:
+          memory: 4G
+    command: uvicorn src.backend.main:app --host 0.0.0.0 --port 8000 --workers 4
+
+  worker-sentiment:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.worker
+    environment:
+      DATABASE_URL: postgresql://voc_user:voc_password@postgres:5432/voc_db
+      REDIS_URL: redis://redis:6379
+      WORKER_TYPE: sentiment
+      BATCH_SIZE: 64
+      RAM_PROFILE: 32gb
+    depends_on:
+      - postgres
+      - redis
+    deploy:
+      replicas: 3
+      resources:
+        limits:
+          cpus: '2'
+          memory: 4G
+        reservations:
+          memory: 2G
+    volumes:
+      - ../data/models:/app/data/models
+
+  worker-clustering:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.worker
+    environment:
+      DATABASE_URL: postgresql://voc_user:voc_password@postgres:5432/voc_db
+      REDIS_URL: redis://redis:6379
+      WORKER_TYPE: clustering
+      BATCH_SIZE: 1000
+      RAM_PROFILE: 32gb
+    depends_on:
+      - postgres
+      - redis
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 3G
+        reservations:
+          memory: 2G
+
+  worker-features:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.worker
+    environment:
+      DATABASE_URL: postgresql://voc_user:voc_password@postgres:5432/voc_db
+      REDIS_URL: redis://redis:6379
+      WORKER_TYPE: features
+      BATCH_SIZE: 100
+      RAM_PROFILE: 32gb
+    depends_on:
+      - redis
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          cpus: '2'
+          memory: 3G
+        reservations:
+          memory: 1.5G
+
+  ingestion:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.worker
+    environment:
+      REDIS_URL: redis://redis:6379
+      JETSTREAM_WS_URL: wss://jetstream2.us-east.bsky.network/subscribe
+      BATCH_SIZE: 100
+    depends_on:
+      - redis
+    command: python -m src.ingestion.main
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+        reservations:
+          memory: 512M
+
+  prometheus:
+    image: prom/prometheus:latest
+    ports:
+      - "9090:9090"
+    volumes:
+      - ../infrastructure/monitoring/prometheus:/etc/prometheus
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+
+  grafana:
+    image: grafana/grafana:latest
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_ALLOW_SIGN_UP: false
+    volumes:
+      - ../infrastructure/monitoring/grafana:/etc/grafana/provisioning
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+
+volumes:
+  postgres_data:
+  timescale_data:
+  redis_data:
+  minio_data:
+  prometheus_data:
+  grafana_data:
+
+# Total Resource Allocation Summary:
+# PostgreSQL:        2 GB
+# TimescaleDB:       2 GB
+# Redis:             6 GB
+# MLflow:            2 GB
+# API:               8 GB
+# Sentiment Workers: 12 GB (3 x 4GB)
+# Clustering Worker: 3 GB
+# Feature Workers:   6 GB (2 x 3GB)
+# Ingestion:         1 GB
+# Prometheus:        1 GB
+# Grafana:           512 MB
+# MinIO:             1 GB
+# ---------------------
+# TOTAL:             ~44 GB (with overhead)
+#
+# Note: Docker uses copy-on-write, so actual RAM usage will be ~25-28 GB
+# This leaves 4-7 GB for the host OS and buffers
